@@ -11,6 +11,12 @@
 
 namespace deepep::ep_gmm_fused {
 
+inline void CheckExpertTopology(int64_t epSize, int64_t expertNum)
+{
+    const char* error = TilingValidation::ValidateExpertTopology(epSize, expertNum);
+    TORCH_CHECK(error == nullptr, error);
+}
+
 // Call after dtype/device/contiguity checks. ATen compares the occupied byte
 // intervals of contiguous views, including views with different storage offsets.
 inline void CheckNoOverlap(const at::Tensor& output, const at::Tensor& input, const char* outputName,
@@ -33,7 +39,7 @@ inline at::Tensor GroupedMatMulAllToAllVUdmaMeta(const at::Tensor& x, const at::
         TORCH_CHECK(error == nullptr, "invalid GroupedMatMul tiling: ", error);
     }
     TORCH_CHECK(x.dim() == 2 && weight.dim() == 3, "expected x[m,k] and weight[e,k,n]");
-    TORCH_CHECK(epSize > 0 && expertNum > 0 && expertNum % epSize == 0, "invalid expert topology");
+    CheckExpertTopology(epSize, expertNum);
     TORCH_CHECK(false,
                 "gmm_alltoallv has a route-dependent output shape; Meta/FakeTensor and torch.compile "
                 "require out= with shape [sum(local_tokens_per_expert), n]");
@@ -49,7 +55,7 @@ inline at::Tensor GroupedMatMulAllToAllVUdmaOutMeta(const at::Tensor& x, const a
         TORCH_CHECK(error == nullptr, "invalid GroupedMatMul tiling: ", error);
     }
     TORCH_CHECK(x.dim() == 2 && weight.dim() == 3, "expected x[m,k] and weight[e,k,n]");
-    TORCH_CHECK(epSize > 0 && expertNum > 0 && expertNum % epSize == 0, "invalid expert topology");
+    CheckExpertTopology(epSize, expertNum);
     TORCH_CHECK(output.dim() == 2 && output.size(1) == weight.size(2), "invalid out shape");
     return output;
 }

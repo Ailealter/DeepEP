@@ -14,13 +14,29 @@
 // be checked on a CPU. No function here modifies the device synchronization.
 namespace deepep::ep_gmm_fused::TilingValidation {
 
-constexpr uint64_t kSymmetricDataBytes = 400ULL * 1024 * 1024;
+constexpr uint32_t kLegacyMaxRanks = 8;
+constexpr uint32_t kMaxRanks = 128;
+constexpr uint32_t kMaxLocalExperts = 64;
+constexpr uint64_t kSymmetricDataBytes = 512ULL * 1024 * 1024;
 // CATLASS Ascend950 LocalTensorBuffer allocates ArchTag::UB_SIZE, not the
 // physical 256 KiB. Device configuration headers assert this budget matches.
 constexpr uint64_t kCompiledUbBytes = 248ULL * 1024;
 constexpr uint64_t kWqeScratchBytes = 256;
 constexpr uint64_t kIntMax = std::numeric_limits<int32_t>::max();
 constexpr uint64_t kUintMax = std::numeric_limits<uint32_t>::max();
+
+constexpr bool IsLargeEp(int64_t worldSize)
+{
+    return worldSize > kLegacyMaxRanks;
+}
+
+inline const char* ValidateExpertTopology(int64_t epSize, int64_t expertNum)
+{
+    if (epSize <= 0 || epSize > kMaxRanks) return "ep_size must be in [1, 128]";
+    if (expertNum <= 0 || expertNum % epSize != 0) return "expert_num must be positive and divisible by ep_size";
+    if (expertNum / epSize > kMaxLocalExperts) return "local expert count exceeds 64";
+    return nullptr;
+}
 
 struct AllToAllV {
     uint32_t m0, n0, k0, commBlockM, stageRows, workspaceStages;
@@ -37,6 +53,22 @@ struct GroupedMatMul {
 inline uint64_t CeilDiv(uint64_t value, uint64_t divisor)
 {
     return value / divisor + (value % divisor != 0);
+}
+
+inline uint32_t DefaultStageRows(uint32_t k, uint32_t worldSize, uint32_t tileRows, uint32_t preferredRows,
+                                 uint32_t stages)
+{
+    if (k == 0 || worldSize == 0 || tileRows == 0 || stages == 0) return 0;
+    const uint64_t alignedK = CeilDiv(k, 256) * 256;
+    const uint64_t capacity = kSymmetricDataBytes / sizeof(uint16_t) / stages / worldSize / alignedK;
+    return static_cast<uint32_t>(std::min<uint64_t>(preferredRows, capacity) / tileRows * tileRows);
+}
+
+inline bool ValidSelfCopyCores(uint32_t worldSize, uint32_t coreCount, uint32_t selfCopyCores)
+{
+    // A shared peer worker can handle the local copy. Only spare cores can join it.
+    const uint32_t available = coreCount > worldSize ? coreCount - worldSize + 1 : 1;
+    return selfCopyCores > 0 && selfCopyCores <= available;
 }
 
 inline uint32_t LocalCopyRowCapacity(uint32_t columns, uint64_t ubBytes)
@@ -127,8 +159,11 @@ inline const char* ParseGroupedMatMul(const int64_t* values, size_t count, Group
 
 inline const char* CheckHardware(uint32_t worldSize, uint32_t coreCount, uint64_t ubBytes)
 {
-    if (worldSize == 0 || worldSize > 8 || coreCount < worldSize) {
-        return "tiling requires world_size in [1, 8] and at least one AI core per rank";
+    if (worldSize == 0 || worldSize > kMaxRanks || coreCount == 0) {
+        return "tiling requires world_size in [1, 128] and a positive AI-core count";
+    }
+    if (!IsLargeEp(worldSize) && coreCount < worldSize) {
+        return "EP <= 8 requires at least one AI core per rank";
     }
     if (ubBytes <= kWqeScratchBytes) {
         return "failed to query a usable device UB capacity";
@@ -142,9 +177,10 @@ inline const char* ValidateAllToAllV(const AllToAllV& tiling, uint32_t m, uint32
     if (const char* error = CheckHardware(worldSize, coreCount, ubBytes)) {
         return error;
     }
-    if (tiling.exportCoreCount > coreCount || static_cast<uint64_t>(worldSize) + tiling.selfCopyCores - 1 > coreCount) {
+    if (tiling.exportCoreCount > coreCount || !ValidSelfCopyCores(worldSize, coreCount, tiling.selfCopyCores)) {
         return "tiling worker count exceeds the available AI cores";
     }
+    if (tiling.stageRows == 0) return "symmetric workspace cannot hold one M0 tile per EP rank";
     // Export and communication run on different AIV subcores. Each uses two
     // tiles from UB offset zero; the communication block reserves the UB tail.
     if (4ULL * tiling.localCopyTileRows * tiling.k0 + kWqeScratchBytes > std::min(ubBytes, kCompiledUbBytes)) {
@@ -166,8 +202,8 @@ inline const char* ValidateAllToAllV(const AllToAllV& tiling, uint32_t m, uint32
     return nullptr;
 }
 
-inline const char* ValidateGroupedMatMul(const GroupedMatMul& tiling, uint32_t n, uint32_t worldSize,
-                                         uint32_t coreCount, uint64_t ubBytes)
+inline const char* ResolveAndValidateGroupedMatMul(GroupedMatMul& tiling, uint32_t n, uint32_t worldSize,
+                                                   uint32_t coreCount, uint64_t ubBytes)
 {
     if (const char* error = CheckHardware(worldSize, coreCount, ubBytes)) {
         return error;
@@ -176,7 +212,7 @@ inline const char* ValidateGroupedMatMul(const GroupedMatMul& tiling, uint32_t n
     if (nLoops == 0 || n > kUintMax - tiling.n0 + 1) {
         return "N must be positive and its tile ceiling must fit uint32";
     }
-    if (tiling.selfCopyCores == 0 || static_cast<uint64_t>(worldSize) + tiling.selfCopyCores - 1 > coreCount) {
+    if (!ValidSelfCopyCores(worldSize, coreCount, tiling.selfCopyCores)) {
         return "self_copy_cores exceeds the available AIV worker pool";
     }
     if (tiling.stageRows % tiling.m0 != 0 || (tiling.workspaceStages != 2 && tiling.workspaceStages != 3)) {
@@ -204,6 +240,7 @@ inline const char* ValidateGroupedMatMul(const GroupedMatMul& tiling, uint32_t n
     if (4ULL * tiling.localCopyTileRows * alignedColumns + kWqeScratchBytes > std::min(ubBytes, kCompiledUbBytes)) {
         return "local_copy_tile_rows exceeds the two-buffer UB capacity; explicit tiling is not clamped";
     }
+    tiling.stageRows = static_cast<uint32_t>(stageRows);
     return nullptr;
 }
 

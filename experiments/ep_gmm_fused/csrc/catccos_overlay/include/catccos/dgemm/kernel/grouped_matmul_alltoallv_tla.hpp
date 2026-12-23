@@ -16,6 +16,7 @@
 #include "catlass/matrix_coord.hpp"
 
 #include "catccos/catccos.hpp"
+#include "catccos/dgemm/alltoallv_allgather_problem_shape.hpp"
 #include "catccos/symm_coord.hpp"
 #include "catccos/layout/dist_matrix.hpp"
 
@@ -25,8 +26,8 @@ using Catlass::GemmCoord;
 using Catlass::MatrixCoord;
 
 template <class ProblemShape_, class BlockMmad_, class BlockComm_, class BlockMmadScheduler_, class BlockCommScheduler_,
-          uint32_t WORKSPACE_STAGES_, uint64_t SYMMETRIC_DATA_BYTES_ = 1000UL * 1024 * 1024,
-          bool TARGET_ORDER_STAGING_ = false>
+          uint32_t WORKSPACE_STAGES_, uint64_t SYMMETRIC_DATA_BYTES_, bool TARGET_ORDER_STAGING_ = false,
+          bool USE_GM_SCHEDULER_ = false>
 class GroupedMatmulAllToAllVTla {
 public:
     using ProblemShape = ProblemShape_;
@@ -56,6 +57,7 @@ public:
     static constexpr uint32_t WORKSPACE_STAGES = WORKSPACE_STAGES_;
     static constexpr uint64_t SYMMETRIC_DATA_BYTES = SYMMETRIC_DATA_BYTES_;
     static constexpr bool TARGET_ORDER_STAGING = TARGET_ORDER_STAGING_;
+    static constexpr bool USE_GM_SCHEDULER = USE_GM_SCHEDULER_;
     static constexpr uint32_t L1_TILE_M = tla::get<0>(L1TileShape{});
     static constexpr uint32_t L1_TILE_N = tla::get<1>(L1TileShape{});
     static constexpr uint32_t L1_TILE_K = tla::get<2>(L1TileShape{});
@@ -74,6 +76,8 @@ public:
         LayoutC layoutC;
         LayoutTagComm layoutTagComm;
         GM_ADDR ptrSymmetric;
+        // Ordinary local GM, one private scheduling table per AIC.
+        GM_ADDR ptrSchedulerWorkspace{nullptr};
         GM_ADDR syncMmadFinish;
         GM_ADDR syncCommFinish;
         uint32_t selfCopyCores;
@@ -387,6 +391,20 @@ public:
 
 private:
     CATLASS_DEVICE
+    BlockMmadScheduler MakeTargetOrderScheduler(Params const& params, uint32_t groupsPerCommInRank,
+                                                MatrixCoord const& blockShape) const
+    {
+        if constexpr (USE_GM_SCHEDULER) {
+            const uint64_t schedulerOffset =
+                static_cast<uint64_t>(AscendC::GetBlockIdx()) * BlockMmadScheduler::WORKSPACE_BYTES;
+            GM_ADDR schedulerWorkspace = params.ptrSchedulerWorkspace + schedulerOffset;
+            return BlockMmadScheduler{params.problemShape, groupsPerCommInRank, blockShape, schedulerWorkspace};
+        } else {
+            return BlockMmadScheduler{params.problemShape, groupsPerCommInRank, blockShape};
+        }
+    }
+
+    CATLASS_DEVICE
     void RunTargetOrderAic(Params const& params)
     {
         uint32_t rankSize = params.problemShape.rankSize();
@@ -398,7 +416,7 @@ private:
             groupsPerCommInRank = Max<uint32_t>(1U, tilePerCommInRank / nLoops);
         }
         GemmCoord mmadBlockShape{L1_TILE_M, L1_TILE_N, L1_TILE_K};
-        BlockMmadScheduler scheduler{params.problemShape, groupsPerCommInRank, mmadBlockShape.GetCoordMN()};
+        auto scheduler = MakeTargetOrderScheduler(params, groupsPerCommInRank, mmadBlockShape.GetCoordMN());
 
         uint32_t stageRows = groupsPerCommInRank * L1_TILE_M;
         auto layoutTagSymmetric =
@@ -472,11 +490,9 @@ private:
         uint32_t coreCount = AscendC::GetBlockNum();
         uint32_t availableSelfCores = coreCount >= rankSize ? coreCount - rankSize + 1 : 1;
         uint32_t selfCopyCores = params.selfCopyCores == 0 ? 1U : Min(params.selfCopyCores, availableSelfCores);
-        bool isPrimaryPeerCore = aicoreIdx < rankSize;
-        bool isExtraSelfCopyCore = aicoreIdx >= rankSize && aicoreIdx < rankSize + selfCopyCores - 1;
-        uint32_t srcRankIdx = isExtraSelfCopyCore ? rankIdx : aicoreIdx;
-        uint32_t selfWorkerIdx = isExtraSelfCopyCore ? aicoreIdx - rankSize + 1 : 0;
-        uint32_t srcEpIdx = srcRankIdx % params.problemShape.epSize();
+        MoePeerSchedule peers{rankSize, rankIdx, coreCount, aicoreIdx, selfCopyCores};
+        uint32_t selfWorkerIdx = peers.selfWorkerIdx;
+        uint32_t srcEpIdx = peers.firstPeer % params.problemShape.epSize();
 
         uint32_t groupsPerCommInRank = params.stageRows / L1_TILE_M;
         if (params.stageRows == 0) {
@@ -505,14 +521,15 @@ private:
         gmC.SetGlobalBuffer(reinterpret_cast<__gm__ ElementC*>(params.ptrC));
         auto const& layoutC = params.layoutTagComm;
 
-        bool isSyncCore = (subcoreIdx == 0) && (srcRankIdx == rankIdx);
-        // Only the primary self core owns synchronization. Extra self-copy
-        // workers map to the same source rank but must not duplicate it.
-        isSyncCore = isSyncCore && isPrimaryPeerCore;
-        bool isCommCore = (subcoreIdx == 0) && (isPrimaryPeerCore || isExtraSelfCopyCore);
+        // A large rank ID need not have a matching physical core. Use core 0
+        // for local synchronization there, and retain the fixed self core on small EP.
+        bool isSyncCore = subcoreIdx == 0 && aicoreIdx == (USE_GM_SCHEDULER ? 0U : rankIdx);
+        bool isCommCore = subcoreIdx == 0 && (peers.isPrimaryPeerCore || peers.isExtraSelfCopyCore);
         auto syncMmadFinish = reinterpret_cast<__gm__ int32_t*>(params.syncMmadFinish);
-        if (isCommCore) {
-            syncMmadFinish = static_cast<__gm__ int32_t*>(aclshmem_ptr(params.syncMmadFinish, srcRankIdx));
+        if constexpr (!USE_GM_SCHEDULER) {
+            if (isCommCore) {
+                syncMmadFinish = static_cast<__gm__ int32_t*>(aclshmem_ptr(params.syncMmadFinish, peers.firstPeer));
+            }
         }
         auto syncCommFinish = reinterpret_cast<__gm__ int32_t*>(params.syncCommFinish);
 
@@ -526,7 +543,9 @@ private:
         uint32_t commLoops = scheduler.GetCommLoops();
         for (uint32_t commIdx = 0; commIdx < commLoops; ++commIdx) {
             uint32_t stageIdx = commIdx % WORKSPACE_STAGES;
-            scheduler.UpdateCommContext(commIdx);
+            if constexpr (!USE_GM_SCHEDULER) {
+                scheduler.UpdateCommContext(commIdx);
+            }
             receiveAccum += scheduler.GetActualReceiveAccum(commIdx);
 
             Catlass::Arch::CrossCoreWaitFlag(flagAicFinishStore[stageIdx]);
@@ -535,8 +554,21 @@ private:
                 aclshmemx_signal_op(syncMmadFinish, commIdx + 1, ACLSHMEM_SIGNAL_SET, rankIdx);
             }
 
-            if (isCommCore && scheduler.HasInput()) {
-                aclshmem_signal_wait_until(syncMmadFinish, ACLSHMEM_CMP_EQ, commIdx + 1);
+            // One owner issues each remote GET. The fixed-peer path visits at
+            // most one peer and reuses its signal pointer across rounds.
+            uint32_t peerStride = USE_GM_SCHEDULER ? peers.peerStride : rankSize;
+            for (uint32_t srcRankIdx = peers.firstPeer; isCommCore && srcRankIdx < rankSize; srcRankIdx += peerStride) {
+                if constexpr (USE_GM_SCHEDULER) {
+                    scheduler.UpdateCommContext(commIdx, srcRankIdx % params.problemShape.epSize());
+                }
+                if (!scheduler.HasInput()) {
+                    continue;
+                }
+                auto peerReady = syncMmadFinish;
+                if constexpr (USE_GM_SCHEDULER) {
+                    peerReady = static_cast<__gm__ int32_t*>(aclshmem_ptr(params.syncMmadFinish, srcRankIdx));
+                }
+                aclshmem_signal_wait_until(peerReady, ACLSHMEM_CMP_EQ, commIdx + 1);
 
                 uint32_t actualRows = scheduler.GetActualRows();
                 uint32_t workerRowOffset = 0;

@@ -48,7 +48,7 @@ MMAD_SHAPES = {
 }
 # CATLASS Ascend950 LocalTensorBuffer allocation, smaller than physical UB.
 UB_BYTES = 248 * 1024
-WORKSPACE_BYTES = 400 * 1024 * 1024
+WORKSPACE_BYTES = 512 * 1024 * 1024
 UDMA_SCRATCH_BYTES = 256
 UINT32_MAX = (1 << 32) - 1
 INT32_MAX = (1 << 31) - 1
@@ -118,9 +118,9 @@ def validate_tiling(
             _integer(name, value)
     if m is not None:
         _integer("m", m, 0 if operator == GROUPED_MATMUL else 1)
-    if world_size is not None and world_size > 8:
-        raise ValueError("world_size must not exceed 8")
-    if aic_cores is not None and world_size is not None and aic_cores < world_size:
+    if world_size is not None and world_size > 128:
+        raise ValueError("world_size must not exceed 128")
+    if aic_cores is not None and world_size is not None and aic_cores < world_size <= 8:
         raise ValueError("at least one AI core per rank is required")
     ub_capacity = min(_integer("ub_bytes", ub_bytes), UB_BYTES)
     local_rows = result["local_copy_tile_rows"]
@@ -149,11 +149,11 @@ def validate_tiling(
             # DistRowMajor aligns BF16 staging rows to 512 bytes (256 elements).
             workspace = stages * result["stage_rows"] * world_size * _aligned(k, 256) * 2
             if workspace > WORKSPACE_BYTES:
-                raise ValueError("tiling exceeds the 400 MiB symmetric workspace")
+                raise ValueError(f"tiling exceeds the {WORKSPACE_BYTES // 1024**2} MiB symmetric workspace")
         if aic_cores is not None:
             if result["export_core_count"] > aic_cores:
                 raise ValueError("export_core_count exceeds the AI-core count")
-            if world_size is not None and world_size + result["self_copy_cores"] - 1 > aic_cores:
+            if world_size is not None and result["self_copy_cores"] > max(1, aic_cores - world_size + 1):
                 raise ValueError("self_copy_cores exceeds the available AIV worker pool")
             if n is not None and world_size is not None:
                 tasks = (result["stage_rows"] // result["m0"]) * world_size * ((n + result["n0"] - 1) // result["n0"])
@@ -174,7 +174,7 @@ def validate_tiling(
         if m is not None and m > UINT32_MAX - result["m0"] + 1:
             raise ValueError("input rows overflow the target-order tiling scheduler")
         if aic_cores is not None and world_size is not None:
-            if world_size + result["self_copy_cores"] - 1 > aic_cores:
+            if result["self_copy_cores"] > max(1, aic_cores - world_size + 1):
                 raise ValueError("self_copy_cores exceeds the available AIV worker pool")
             if stage_rows == 0:
                 blocks = aic_cores * result["comm_interval"]
@@ -193,7 +193,7 @@ def validate_tiling(
                 raise ValueError("stage_rows * world_size exceeds uint32")
             if n is not None:
                 if stages * stage_rows * world_size * n * 2 > WORKSPACE_BYTES:
-                    raise ValueError("tiling exceeds the 400 MiB symmetric workspace")
+                    raise ValueError(f"tiling exceeds the {WORKSPACE_BYTES // 1024**2} MiB symmetric workspace")
                 n_loops = (n + result["n0"] - 1) // result["n0"]
                 tasks = (stage_rows // result["m0"]) * world_size * n_loops
                 if aic_cores is not None and tasks > UINT32_MAX - aic_cores:
@@ -214,6 +214,11 @@ def default_tiling(case):
     export = case.get("output_all_to_allv", False)
     if operator == ALL_TO_ALLV:
         values = [128, 256, 256, 64, 1280, 2, 32, 1, 0, 1]
+        if case["world_size"] > 8:
+            capacity = WORKSPACE_BYTES // 2 // values[5] // case["world_size"] // _aligned(k, 256)
+            values[4] = min(values[4], capacity) // values[0] * values[0]
+            if values[4] == 0:
+                raise ValueError("symmetric workspace cannot hold one M0 tile per EP rank")
         if business and m == 131072 and k == 2048:
             if n == 1024:
                 values = (
@@ -234,6 +239,8 @@ def default_tiling(case):
             values = [256, 256, 256, 32, 2048, 2, 16, 1, 8, 4 if n == 6144 else 8]
     elif operator == GROUPED_MATMUL:
         values = [128, 256, 256, 10, 32, 0, 2, 1]
+        if case["world_size"] > 8:
+            values[5] = values[0]
         if business and n == 2048:
             if k == 1024:
                 values = [128, 256, 256, 10, 4, 0, 2, 1]

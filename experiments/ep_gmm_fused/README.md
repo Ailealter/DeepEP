@@ -22,7 +22,8 @@ ep_gmm_fused/
 ```
 
 SHMEM 的初始化、内部对称工作区和销毁复用根 `csrc/runtime/session.hpp/.cpp` 的可选 UDMA 入口。
-本模块借用固定 `400 MiB + 4 KiB` 工作区，负责算子布局和实际执行流同步。产品包不依赖测试目录。
+每个 rank 的对称工作区固定为 512 MiB 数据区加 4 KiB 控制区。两个算子的同步信号都从 512 MiB 偏移处开始。
+显式设置的 `heap_size` 必须大于整个工作区。产品包不依赖测试目录。
 
 ## 构建
 
@@ -144,6 +145,16 @@ destroy_udma_group()
 逆向 `gmm_alltoallv` 的输出行数取决于路由，Meta/FakeTensor 或编译路径须提供形状为
 `[sum(local_tokens_per_expert), n]` 的 `out`；普通 eager 调用仍可自动分配输出。
 
+## EP16、EP32、EP64 和 EP128
+
+两个算子支持大 EP 域，正向支持 `output_all_to_allv=True` 导出分发结果。EP 大于 8 时，
+算子按来源处理数据，在全局内存（GM）中保存调度表。每个通信核可处理多个 peer，每个 peer 只由一个核提交请求。
+各 rank 保持形状参数和调度配置一致。默认配置按工作区容量选择每轮行数，显式配置超出容量时会报错。
+
+每个远端 peer 都须支持 UDMA 数据传输和 MTE 同步信号访问。
+两个算子都只按 EP 大小选择调度器。EP ≤ 8 沿用原调度器，EP > 8 使用 GM 调度器。
+两条路径均支持每卡 1～64 个专家。
+
 ## 64 卡、EP=4、外层 EFTP
 
 创建 16 个互不相交的 EP ProcessGroup，每进程将所属的一个组传入上述接口即可。
@@ -156,12 +167,13 @@ destroy_udma_group()
 
 ## 张量与路由约定
 
-- EP size 1–8；BF16 contiguous NPU 输入；每卡权重 `[local_experts, K, N]`。
+- EP 大小为 1–128。输入为连续的 BF16 NPU 张量，每卡权重形状为 `[local_experts, K, N]`。
 - `local_counts` 长度 `expert_num`，按目标 EP rank、目标 local expert 排列。
 - `received_counts` 长度相同，按源 EP rank、当前 rank 的 local expert 排列。
 - 正向输入 `[M,K]` 按全局专家排列，每 rank 的 M 相同；结果按 local expert、源 rank 排列。
 - 逆向输入使用正向结果的排列，结果恢复源 rank 的全局专家顺序；本地输入/输出行数可不同。
-- 正向最多 64 个本地专家，逆向最多 32 个；输入 M 必须大于 0。
+- 两个算子每卡最多 64 个本地专家。允许单个专家为空，每个 rank 的输入总行数必须大于 0。
+  组合调用时，正向分发后每个 rank 至少收到一行才能执行逆向。
 - 路由可传 host 整数列表、CPU int64、NPU int64。host 路径每次包含 H2D；性能用例默认 NPU。
 - 正向可 `received_rows=` 避免 count D2H，可 `output_all_to_allv=True` 返回 `(result, dispatched)`。
 - 两算子均支持 `out=`；正向导出还支持 `all_to_allv_out=`。异步结果需按 NPU stream 规则消费。

@@ -12,6 +12,8 @@
 #ifndef CATCCOS_COMM_BLOCK_SCHEDULER_GMM_ALLTOALLV_TARGET_ORDER_HPP
 #define CATCCOS_COMM_BLOCK_SCHEDULER_GMM_ALLTOALLV_TARGET_ORDER_HPP
 
+#include <type_traits>
+
 #include "catlass/catlass.hpp"
 #include "catlass/matrix_coord.hpp"
 
@@ -25,7 +27,7 @@ using Catlass::MatrixCoord;
 /// Consumer-side scheduler paired with
 /// BlockMmadSchedulerGmmAllToAllVTargetOrder. For one source rank and one
 /// communication round it describes a single contiguous [rows, N] transfer.
-template <class MoeConstraints_ = DGemm::DefaultMoeConstraints, bool IsDynamic_ = true>
+template <class MoeConstraints_ = DGemm::DefaultMoeConstraints, bool IsDynamic_ = true, bool UseGmScheduler = false>
 struct BlockCommSchedulerGmmAllToAllVTargetOrder {
     using MoeConstraints = MoeConstraints_;
     using ProblemShape = DGemm::AllToAllVAllGatherProblemShape;
@@ -72,13 +74,16 @@ struct BlockCommSchedulerGmmAllToAllVTargetOrder {
     uint32_t commLoops{0};
 
     uint32_t inputGroupNum[MoeConstraints::EP_SIZE_LIMIT]{};
-    uint32_t inputGroupNumInLocalExpert[MoeConstraints::EP_SIZE_LIMIT][MoeConstraints::LOCAL_EXPERT_NUM_LIMIT]{};
+    // Keep the fixed-peer cache for small EP. Large EP reads only the current
+    // peer's tokens instead of allocating a 128 x 64 table on each AIV.
+    struct NoCache {};
+    using ExpertGroups = uint32_t[MoeConstraints::EP_SIZE_LIMIT][MoeConstraints::LOCAL_EXPERT_NUM_LIMIT];
+    std::conditional_t<UseGmScheduler, NoCache, ExpertGroups> inputGroupNumInLocalExpert{};
     uint32_t inputRowOffset[MoeConstraints::EP_SIZE_LIMIT]{};
     uint32_t outputGroupNum[MoeConstraints::RANK_SIZE_LIMIT]{};
 
     uint32_t actualRows{0};
     uint32_t outputRowOffset{0};
-    uint32_t consumedRows{0};
 
     CATLASS_DEVICE
     BlockCommSchedulerGmmAllToAllVTargetOrder() = default;
@@ -98,7 +103,9 @@ struct BlockCommSchedulerGmmAllToAllVTargetOrder {
             for (uint32_t localExpertIdx = 0; localExpertIdx < problemShape.localExpertNum(); ++localExpertIdx) {
                 uint32_t tokens = problemShape.localTokensPerExpert(epIdx, localExpertIdx);
                 uint32_t groups = CeilDiv(tokens, blockM);
-                inputGroupNumInLocalExpert[epIdx][localExpertIdx] = groups;
+                if constexpr (!UseGmScheduler) {
+                    inputGroupNumInLocalExpert[epIdx][localExpertIdx] = groups;
+                }
                 inputGroupNum[epIdx] += groups;
                 inputRows += tokens;
             }
@@ -123,29 +130,43 @@ struct BlockCommSchedulerGmmAllToAllVTargetOrder {
     CATLASS_DEVICE
     void UpdateCommContext(uint32_t commIdx)
     {
-        if (commIdx != 0) {
-            consumedRows += actualRows;
-        }
-        outputRowOffset = inputRowOffset[srcEpIdx] + consumedRows;
-        actualRows = 0;
+        UpdateCommContext(commIdx, srcEpIdx);
+    }
 
+    CATLASS_DEVICE
+    void UpdateCommContext(uint32_t commIdx, uint32_t peer)
+    {
+        // Each worker visits its assigned peers once per round. Their cursors
+        // advance independently by real rows, excluding padding in tail tiles.
+        outputRowOffset = inputRowOffset[peer];
+        actualRows = 0;
         uint32_t skipGroups = commIdx * groupsPerCommInRank;
-        uint32_t remainingGroups = Min(groupsPerCommInRank, ClipSub(inputGroupNum[srcEpIdx], skipGroups));
+        uint32_t remainingGroups = Min(groupsPerCommInRank, ClipSub(inputGroupNum[peer], skipGroups));
         for (uint32_t localExpertIdx = 0; localExpertIdx < problemShape.localExpertNum() && remainingGroups != 0;
              ++localExpertIdx) {
-            uint32_t expertGroups = inputGroupNumInLocalExpert[srcEpIdx][localExpertIdx];
+            uint32_t tokens;
+            uint32_t expertGroups;
+            if constexpr (UseGmScheduler) {
+                tokens = problemShape.localTokensPerExpert(peer, localExpertIdx);
+                expertGroups = CeilDiv(tokens, blockM);
+            } else {
+                expertGroups = inputGroupNumInLocalExpert[peer][localExpertIdx];
+            }
             if (skipGroups >= expertGroups) {
                 skipGroups -= expertGroups;
                 continue;
             }
 
             uint32_t groups = Min(remainingGroups, expertGroups - skipGroups);
-            uint32_t tokens = problemShape.localTokensPerExpert(srcEpIdx, localExpertIdx);
+            if constexpr (!UseGmScheduler) {
+                tokens = problemShape.localTokensPerExpert(peer, localExpertIdx);
+            }
             uint32_t startRow = skipGroups * blockM;
             actualRows += Min(groups * blockM, ClipSub(tokens, startRow));
             remainingGroups -= groups;
             skipGroups = 0;
         }
+        inputRowOffset[peer] += actualRows;
     }
 
     CATLASS_DEVICE

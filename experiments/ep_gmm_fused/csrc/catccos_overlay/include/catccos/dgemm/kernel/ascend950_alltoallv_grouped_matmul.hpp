@@ -20,6 +20,7 @@
 #include "catlass/matrix_coord.hpp"
 
 #include "catccos/catccos.hpp"
+#include "catccos/dgemm/alltoallv_allgather_problem_shape.hpp"
 #include "catccos/dgemm/moe_route_metadata.hpp"
 #include "catccos/layout/dist_matrix.hpp"
 #ifdef ENABLE_TIMER
@@ -96,8 +97,8 @@ struct AllToAllVExportParams<true, ElementA_> {
 };
 
 template <class ProblemShape_, class BlockMmad_, class BlockComm_, class BlockMmadScheduler_, class BlockCommScheduler_,
-          uint32_t WORKSPACE_STAGES_, bool USE_UDMA_PEER_SERIAL_SCHEDULE_ = false, bool EXPORT_ALLTOALLV_ = false,
-          class BlockExport_ = void>
+          uint32_t WORKSPACE_STAGES_, uint64_t SYMMETRIC_DATA_BYTES, bool USE_UDMA_PEER_SERIAL_SCHEDULE_ = false,
+          bool EXPORT_ALLTOALLV_ = false, class BlockExport_ = void, bool USE_GM_SCHEDULER_ = false>
 class Ascend950AllToAllVGroupedMatmul {
 public:
     using ProblemShape = ProblemShape_;
@@ -124,6 +125,7 @@ public:
     static constexpr uint32_t WORKSPACE_STAGES = WORKSPACE_STAGES_;
     static constexpr bool USE_UDMA_PEER_SERIAL_SCHEDULE = USE_UDMA_PEER_SERIAL_SCHEDULE_;
     static constexpr bool EXPORT_ALLTOALLV = EXPORT_ALLTOALLV_;
+    static constexpr bool USE_GM_SCHEDULER = USE_GM_SCHEDULER_;
     static_assert(!EXPORT_ALLTOALLV || WORKSPACE_STAGES >= 2,
                   "Pipelined AllToAllV export requires at least two staging buffers");
     static_assert(!EXPORT_ALLTOALLV || USE_UDMA_PEER_SERIAL_SCHEDULE,
@@ -148,6 +150,8 @@ public:
         LayoutTagA layoutTagA;
         LayoutTagB layoutTagB;
         GM_ADDR ptrSymmetric;
+        // Ordinary local GM, one private scheduling table per AIC.
+        GM_ADDR ptrSchedulerWorkspace{nullptr};
         GM_ADDR syncMmadFinish;
         GM_ADDR syncCommFinish;
         uint32_t exportCoreCount;
@@ -233,11 +237,10 @@ public:
         typename BlockComm::TileRemoteCopy::Params tileParams{args.commTileShape};
         BlockCommParams blockCommParams{args.commBlockShape, tileParams};
 
-        constexpr size_t IPC_BUFF_MAX_SIZE = 200 * 1024 * 1024 * sizeof(half);
         constexpr size_t SYNC_UNIT_SIZE = 4 * sizeof(int64_t);
         uint64_t symmetricOffset = 0;
         auto gmSymmetric = args.ptrSymmetric + symmetricOffset;
-        symmetricOffset += IPC_BUFF_MAX_SIZE;
+        symmetricOffset += SYMMETRIC_DATA_BYTES;
         auto syncMmadFinish = args.ptrSymmetric + symmetricOffset;
         symmetricOffset += SYNC_UNIT_SIZE;
         auto syncCommFinish = args.ptrSymmetric + symmetricOffset;
@@ -274,6 +277,19 @@ public:
     template <int32_t CORE_TYPE = g_coreType>
     CATLASS_DEVICE void operator()(Params const& params);
 
+    CATLASS_DEVICE static BlockMmadScheduler MakeMmadScheduler(Params const& params, uint32_t commShapeM,
+                                                               MatrixCoord const& blockShapeMN)
+    {
+        if constexpr (USE_GM_SCHEDULER) {
+            const uint64_t schedulerOffset =
+                static_cast<uint64_t>(AscendC::GetBlockIdx()) * BlockMmadScheduler::WORKSPACE_BYTES;
+            GM_ADDR schedulerWorkspace = params.ptrSchedulerWorkspace + schedulerOffset;
+            return BlockMmadScheduler{params.problemShape, commShapeM, blockShapeMN, schedulerWorkspace};
+        } else {
+            return BlockMmadScheduler{params.problemShape, commShapeM, blockShapeMN};
+        }
+    }
+
     template <>
     CATLASS_DEVICE void operator()<AscendC::AIC>(Params const& params)
     {
@@ -282,7 +298,7 @@ public:
         GemmCoord blockShape = GemmCoord{L1_TILE_M, L1_TILE_N, L1_TILE_K};
         uint32_t commShapeM = params.stageRows == 0 ? params.commInterval * L1_TILE_M : params.stageRows;
         MatrixCoord commShape{commShapeM, params.problemShape.k()};
-        BlockMmadScheduler scheduler{params.problemShape, commShapeM, blockShape.GetCoordMN()};
+        BlockMmadScheduler scheduler = MakeMmadScheduler(params, commShapeM, blockShape.GetCoordMN());
 
         auto rankSize = params.problemShape.rankSize();
         // Match the AIV staging stride while retaining the logical K for tail tiles.
@@ -302,8 +318,6 @@ public:
 
         auto tensorSymmetric = tla::MakeTensor(gmSymmetric, layoutSymmetric, Catlass::Arch::PositionGM{});
         auto tensorC = tla::MakeTensor(gmC, params.layoutC, Catlass::Arch::PositionGM{});
-
-        auto rankIdx = params.problemShape.rankIdx();
 
         auto commLoops = scheduler.GetCommLoops();
         for (uint32_t commIdx = 0; commIdx < commLoops; ++commIdx) {
@@ -392,12 +406,12 @@ public:
         uint32_t availableSelfCores = coreCount >= rankSize ? coreCount - rankSize + 1 : 1;
         uint32_t selfCopyCores = params.selfCopyCores == 0 ? 1U : Min(params.selfCopyCores, availableSelfCores);
         bool isExportWorker = EXPORT_ALLTOALLV && subcoreIdx == 0 && aicoreIdx < exportCoreCount;
-        bool isCommWorker = subcoreIdx == 1 && (aicoreIdx < rankSize ||
-                                                (aicoreIdx >= rankSize && aicoreIdx < rankSize + selfCopyCores - 1));
+        auto rankIdx = params.problemShape.rankIdx();
+        MoePeerSchedule peerSchedule{rankSize, rankIdx, coreCount, aicoreIdx, selfCopyCores};
+        bool isCommWorker = subcoreIdx == 1 && (peerSchedule.isPrimaryPeerCore || peerSchedule.isExtraSelfCopyCore);
 
         // 选择唯一的 aicore，对当前 rank 的信号地址进行初始化
         bool isRootCore = (AscendC::GetBlockIdx() == 0);
-        auto rankIdx = params.problemShape.rankIdx();
         if (isRootCore) {
             aclshmemx_signal_op(syncMmadFinish, 0, ACLSHMEM_SIGNAL_SET, rankIdx);
             aclshmemx_signal_op(syncCommFinish, 0, ACLSHMEM_SIGNAL_SET, rankIdx);
@@ -457,18 +471,14 @@ public:
             }
 
             if constexpr (USE_UDMA_PEER_SERIAL_SCHEDULE) {
-                // A UDMA queue is owned by one AIV subcore for each destination PE.
-                // Sharing a PE and sync-id between many AIV cores can corrupt or
-                // drop requests. The regular variant keeps local MTE on subcore 0
-                // and remote UDMA puts on subcore 1; the export variant reserves
-                // subcore 0 for the preceding stage's export.
-                bool isPrimaryPeerCore = aicoreIdx < rankSize;
-                bool isExtraSelfCopyCore = aicoreIdx >= rankSize && aicoreIdx < rankSize + selfCopyCores - 1;
-                if (isPrimaryPeerCore || isExtraSelfCopyCore) {
-                    uint32_t dstRankIdx = isExtraSelfCopyCore ? rankIdx : aicoreIdx;
+                // A single AIV subcore owns each remote queue. When peers outnumber physical
+                // cores, the same owner visits its other peers in strides of coreCount.
+                for (uint32_t dstRankIdx = peerSchedule.firstPeer;
+                     (peerSchedule.isPrimaryPeerCore || peerSchedule.isExtraSelfCopyCore) && dstRankIdx < rankSize;
+                     dstRankIdx += peerSchedule.peerStride) {
                     bool isLocalCopy = dstRankIdx == rankIdx;
-                    uint32_t selfWorkerIdx = isExtraSelfCopyCore ? aicoreIdx - rankSize + 1 : 0;
-                    bool ownsPeer;
+                    uint32_t selfWorkerIdx = peerSchedule.selfWorkerIdx;
+                    bool ownsPeer = false;
                     if constexpr (EXPORT_ALLTOALLV) {
                         // Subcore 0 is dedicated to export. Subcore 1 owns both
                         // the self MTE copy and remote UDMA submission so the
@@ -476,7 +486,7 @@ public:
                         ownsPeer = subcoreIdx == 1 && (!isLocalCopy || selfWorkerIdx < selfCopyCores);
                     } else {
                         ownsPeer = (isLocalCopy && subcoreIdx == 0 && selfWorkerIdx < selfCopyCores) ||
-                                   (!isLocalCopy && isPrimaryPeerCore && subcoreIdx == 1);
+                                   (!isLocalCopy && peerSchedule.isPrimaryPeerCore && subcoreIdx == 1);
                     }
                     if (ownsPeer) {
                         auto commOffset = scheduler.GetBlockOffset(0, dstRankIdx);
@@ -552,6 +562,18 @@ public:
                                 }
                             }
                             completionPeerIdx = dstRankIdx;
+                        }
+                    }
+                    if constexpr (!USE_GM_SCHEDULER) {
+                        // Small EP has a dedicated physical core for each peer.
+                        break;
+                    } else if constexpr (EXPORT_ALLTOALLV) {
+                        // Signal this peer before moving on. The last peer uses the loop-end drain.
+                        if (completedBlocks > 0 && dstRankIdx + peerSchedule.peerStride < rankSize) {
+                            blockRemoteCopy.CompleteForSignal();
+                            aclshmemx_signal_op(syncCommFinish, completedBlocks, ACLSHMEM_SIGNAL_ADD,
+                                                completionPeerIdx);
+                            completedBlocks = 0;
                         }
                     }
                 }
@@ -666,6 +688,7 @@ private:
         }
 
         uint64_t sourceOffsets[BlockMmadScheduler::MoeConstraints::RANK_SIZE_LIMIT]{0};
+        const bool useRouteMetadata = !USE_GM_SCHEDULER && params.routeMetadata != nullptr;
         uint64_t outputOffset = 0;
         uint64_t windowStart = static_cast<uint64_t>(commIdx) * commShapeM;
         uint64_t windowEnd = windowStart + commShapeM;
@@ -675,7 +698,7 @@ private:
                 uint64_t sourceOffset = sourceOffsets[srcRankIdx];
                 uint64_t tokenCount = params.problemShape.globalTokensPerLocalExpert(srcRankIdx, localExpertIdx);
                 uint64_t segmentOutputOffset = outputOffset;
-                if (params.routeMetadata != nullptr) {
+                if (useRouteMetadata) {
                     uint32_t segmentIdx = localExpertIdx * params.problemShape.rankSize() + srcRankIdx;
                     sourceOffset = params.routeMetadata->segments[segmentIdx].sourceRowOffset;
                     tokenCount = params.routeMetadata->segments[segmentIdx].rows;
@@ -709,7 +732,7 @@ private:
                     auto layoutDst = layoutOutput.GetTileLayout(actualBlockShape);
                     blockExport(gmSrc, layoutSrc, gmDst, layoutDst, actualBlockShape);
                 }
-                if (params.routeMetadata == nullptr) {
+                if (!useRouteMetadata) {
                     sourceOffsets[srcRankIdx] += tokenCount;
                     outputOffset += tokenCount;
                 }

@@ -8,14 +8,13 @@
 #include <torch/library.h>
 
 #include "torch_npu/csrc/core/npu/NPUStream.h"
-#include "torch_npu/csrc/framework/OpCommand.h"
 
 #include "grouped_mat_mul_all_to_allv_udma_device.hpp"
 #include "../../all_to_allv_grouped_mat_mul_udma/ascend950/udma_runtime.hpp"
 #include "../../tiling_validation.hpp"
 #include "../../tensor_validation.hpp"
+#include "../../udma_launch.hpp"
 
-#include "catccos/dgemm/device/kernel_adapter.hpp"
 #include "platform/platform_ascendc.h"
 
 #include <algorithm>
@@ -116,7 +115,6 @@ TilingProfile ResolveTiling(const TilingProfile& defaultTiling, at::IntArrayRef 
     return result;
 }
 
-constexpr uint32_t kMaxLocalExperts = 32;
 constexpr uint32_t kBf16UbAlignElements = 16;
 
 uint32_t TargetOrderLocalCopyColumns(uint32_t columns)
@@ -132,16 +130,6 @@ void CheckNpuTensor(const at::Tensor& tensor, const char* name, at::ScalarType d
     TORCH_CHECK(tensor.device().type() == c10::DeviceType::PrivateUse1, name, " must be an NPU tensor");
     TORCH_CHECK(tensor.scalar_type() == dtype, name, " has an unsupported dtype");
     TORCH_CHECK(tensor.is_contiguous(), name, " must be contiguous");
-}
-
-template <class Kernel, class Params>
-void LaunchGroupedMatMulAllToAllVUdma(const Params& params, uint32_t blockDim, aclrtStream stream, uint64_t fftsAddress)
-{
-    if (fftsAddress == 0) {
-        Catccos::DGemm::Device::KernelAdapter<Kernel><<<blockDim, nullptr, stream>>>(params, nullptr);
-    } else {
-        Catccos::DGemm::Device::KernelAdapter<Kernel><<<blockDim, nullptr, stream>>>(params, fftsAddress, nullptr);
-    }
 }
 
 at::Tensor GroupedMatMulAllToAllVUdmaImpl(const at::Tensor& x, const at::Tensor& weight,
@@ -165,11 +153,10 @@ at::Tensor GroupedMatMulAllToAllVUdmaImpl(const at::Tensor& x, const at::Tensor&
     runtime.EnsureInitialized();
     runtime.CheckDevice(x.device().index());
     const int64_t worldSize = runtime.WorldSize();
+    CheckExpertTopology(epSize, expertNum);
     TORCH_CHECK(epSize == worldSize, "TP=1 is required: ep_size must equal UDMA world_size");
-    TORCH_CHECK(expertNum > 0 && expertNum % epSize == 0, "expert_num must be positive and divisible by ep_size");
     const int64_t localExpertNum = expertNum / epSize;
     TORCH_CHECK(runtime.Rank() < epSize, "UDMA rank must be smaller than ep_size");
-    TORCH_CHECK(localExpertNum <= kMaxLocalExperts, "local expert count exceeds ", kMaxLocalExperts);
 
     const int64_t inputRows64 = x.size(0);
     const int64_t k64 = x.size(1);
@@ -186,13 +173,15 @@ at::Tensor GroupedMatMulAllToAllVUdmaImpl(const at::Tensor& x, const at::Tensor&
 
     const uint32_t blockDim = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
     TORCH_CHECK(blockDim > 0, "failed to query Ascend AI-core count");
-    TORCH_CHECK(static_cast<int64_t>(blockDim) >= worldSize,
-                "target-order UDMA staging requires at least one AI core per rank");
     const uint32_t m = static_cast<uint32_t>(inputRows64);
     const uint32_t k = static_cast<uint32_t>(k64);
     const uint32_t n = static_cast<uint32_t>(n64);
-    const TilingProfile tiling = ResolveTiling(
-        SelectTiling(k, n, static_cast<uint32_t>(worldSize), static_cast<uint32_t>(expertNum)), tilingValues);
+    const uint32_t ranks = static_cast<uint32_t>(worldSize);
+    auto tiling = ResolveTiling(SelectTiling(k, n, ranks, static_cast<uint32_t>(expertNum)), tilingValues);
+    if (tilingValues.empty() && TilingValidation::IsLargeEp(ranks)) {
+        // The legacy comm_interval can yield less than one M tile per peer at large EP.
+        tiling.stageRows = tiling.m0;
+    }
     uint64_t ubBytes = 0;
     platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubBytes);
     const uint32_t localCopyColumns = TargetOrderLocalCopyColumns(n);
@@ -201,41 +190,18 @@ at::Tensor GroupedMatMulAllToAllVUdmaImpl(const at::Tensor& x, const at::Tensor&
         tilingValues.empty() ? std::min(tiling.localCopyTileRows, TilingValidation::LocalCopyRowCapacity(n, ubBytes))
                              : tiling.localCopyTileRows;
     TORCH_CHECK(localCopyRows > 0 && localCopyColumns > 0, "N is too large for target-order local MTE copy staging");
-    const TilingValidation::GroupedMatMul requested{tiling.m0,
-                                                    tiling.n0,
-                                                    tiling.k0,
-                                                    tiling.commInterval,
-                                                    localCopyRows,
-                                                    tiling.stageRows,
-                                                    tiling.workspaceStages,
-                                                    tiling.selfCopyCores};
-    const char* error =
-        TilingValidation::ValidateGroupedMatMul(requested, n, static_cast<uint32_t>(worldSize), blockDim, ubBytes);
+    TilingValidation::GroupedMatMul requested{tiling.m0,
+                                              tiling.n0,
+                                              tiling.k0,
+                                              tiling.commInterval,
+                                              localCopyRows,
+                                              tiling.stageRows,
+                                              tiling.workspaceStages,
+                                              tiling.selfCopyCores};
+    const char* error = TilingValidation::ResolveAndValidateGroupedMatMul(requested, n, ranks, blockDim, ubBytes);
     TORCH_CHECK(error == nullptr, "invalid GroupedMatMul tiling: ", error);
     TORCH_CHECK(inputRows64 <= std::numeric_limits<uint32_t>::max() - tiling.m0 + 1,
                 "input rows overflow the target-order tiling scheduler");
-    // Target-order staging packs all N tiles of each selected M group into a
-    // contiguous [rows, N] buffer, allowing one UDMA request per source rank
-    // and communication round.
-    uint64_t stageRows = tiling.stageRows;
-    if (stageRows == 0) {
-        TORCH_CHECK((static_cast<uint64_t>(blockDim) * tiling.commInterval) % worldSize == 0,
-                    "AI-core count * comm_interval must be divisible by world_size");
-        const uint64_t blockPerComm = static_cast<uint64_t>(blockDim) * tiling.commInterval;
-        const uint64_t tilePerCommInRank = blockPerComm / static_cast<uint64_t>(worldSize);
-        const uint64_t nLoops = (static_cast<uint64_t>(n64) + tiling.n0 - 1) / tiling.n0;
-        TORCH_CHECK(tilePerCommInRank >= nLoops,
-                    "target-order UDMA staging requires AI-core count * comm_interval / "
-                    "world_size >= ceil(n / N0)");
-        const uint64_t groupsPerCommInRank = std::max<uint64_t>(1, tilePerCommInRank / nLoops);
-        stageRows = groupsPerCommInRank * tiling.m0;
-    }
-    const uint64_t requiredWorkspaceBytes = static_cast<uint64_t>(tiling.workspaceStages) * stageRows *
-                                            static_cast<uint64_t>(worldSize) * static_cast<uint64_t>(n64) *
-                                            sizeof(uint16_t);
-    TORCH_CHECK(requiredWorkspaceBytes <= GroupedMatMulAllToAllVUdmaDefaultConfig::kSymmetricDataBytes,
-                "kernel tiling requires ", requiredWorkspaceBytes, " symmetric workspace bytes, exceeding ",
-                GroupedMatMulAllToAllVUdmaDefaultConfig::kSymmetricDataBytes);
 
     // This fused direction consumes sum(global_tokens) rows and returns
     // sum(local_tokens) rows. Use the caller-provided capacity on the reusable
@@ -269,17 +235,16 @@ at::Tensor GroupedMatMulAllToAllVUdmaImpl(const at::Tensor& x, const at::Tensor&
     Catlass::MatrixCoord commBlockShape{tiling.commBlockM, static_cast<uint32_t>(n64)};
     Catlass::MatrixCoord commTileShape{localCopyRows, localCopyColumns};
     const uint64_t fftsAddress = runtime.FftsAddress();
-    auto launchWithConfig = [&](auto configTag) {
+    auto launchSelected = [&](auto configTag) {
         using SelectedConfig = typename decltype(configTag)::type;
         using SelectedDeviceOp = typename SelectedConfig::Device;
-        using SelectedKernel = typename SelectedConfig::Kernel;
         TORCH_CHECK(tiling.m0 == SelectedConfig::kM0 && tiling.n0 == SelectedConfig::kN0 &&
                         tiling.k0 == SelectedConfig::kK0 && tiling.workspaceStages == SelectedConfig::kWorkspaceStages,
                     "tiling profile does not match the selected kernel instance");
         typename SelectedDeviceOp::Arguments arguments{
             shape,
             static_cast<uint32_t>(runtime.Rank()),
-            static_cast<uint32_t>(worldSize),
+            ranks,
             tiling.commInterval,
             static_cast<uint32_t>(epSize),
             static_cast<uint32_t>(expertNum),
@@ -293,19 +258,19 @@ at::Tensor GroupedMatMulAllToAllVUdmaImpl(const at::Tensor& x, const at::Tensor&
             commBlockShape,
             commTileShape,
             static_cast<uint32_t>(outputRows64),
-            static_cast<uint32_t>(stageRows),
+            requested.stageRows,
             tiling.selfCopyCores,
         };
 
-        SelectedDeviceOp deviceOp;
-        const Catlass::Status initializeStatus = deviceOp.Initialize(arguments);
-        TORCH_CHECK(initializeStatus == Catlass::Status::kSuccess, "failed to initialize the CatCCOS device operator");
-        const typename SelectedDeviceOp::Params params = deviceOp.params();
-        auto launch = [=]() -> int {
-            LaunchGroupedMatMulAllToAllVUdma<SelectedKernel>(params, blockDim, stream, fftsAddress);
-            return 0;
-        };
-        at_npu::native::OpCommand::RunOpApi("GroupedMatMulAllToAllVUdma", launch);
+        LaunchUdma<SelectedConfig>("GroupedMatMulAllToAllVUdma", arguments, x, blockDim, stream, fftsAddress);
+    };
+    auto launchWithConfig = [&](auto configTag) {
+        using Config = typename decltype(configTag)::type;
+        if (TilingValidation::IsLargeEp(worldSize)) {
+            launchSelected(TypeTag<typename Config::template WithScheduler<true>>{});
+        } else {
+            launchSelected(configTag);
+        }
     };
     if (tiling.kernelVariant == KernelVariant::kM0_256N0_256) {
         if (tiling.workspaceStages == 3) {

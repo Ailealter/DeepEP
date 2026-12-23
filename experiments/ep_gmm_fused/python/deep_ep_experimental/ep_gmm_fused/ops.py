@@ -8,11 +8,18 @@ from typing import Mapping, Optional, Sequence, Tuple, Union
 
 import torch
 
+from .routing import _local_expert_count
 from .runtime import get_udma_config
 from ._tiling import TILING_FIELDS, validate_tiling
 
 
 RouteInput = Union[torch.Tensor, Sequence[int]]
+
+
+def _check_topology(ep_size, expert_num):
+    if ep_size != get_udma_config().world_size:
+        raise ValueError("TP=1 requires ep_size == UDMA world_size")
+    _local_expert_count(ep_size, expert_num)
 
 
 def _tiling_arguments(operator, tiling, x, weight, ep_size, output_all_to_allv=False):
@@ -205,10 +212,9 @@ def alltoallv_gmm(
     equals the sum of the global route table. Pass the host-known value to avoid
     a device-to-host synchronization when the global route is an NPU tensor.
     Host routes are a convenience path that performs a small host-to-device copy
-    on every call. When exporting AllToAllV, a host global route additionally
-    builds and copies CatCCOS route-prefix metadata so the kernel can select its
-    optimized metadata path. Reuse device route tensors for performance-critical
-    loops; their export path avoids D2H and uses the compatible kernel fallback.
+    on every call. For EP sizes up to 8, export can use a host-built CatCCOS
+    route-prefix table. Larger groups compute their offsets on the device.
+    Reuse device route tensors for performance-critical loops.
 
     When ``output_all_to_allv=True``, the call returns ``(output,
     all_to_allv_output)``. The second tensor is the exact BF16 activation consumed
@@ -220,11 +226,7 @@ def alltoallv_gmm(
     result. Every rank must pass the same configuration for this collective.
     Load it once with :func:`load_tiling_config` outside the hot loop.
     """
-    config = get_udma_config()
-    if ep_size != config.world_size:
-        raise ValueError("TP=1 requires ep_size == UDMA world_size")
-    if expert_num <= 0 or expert_num % ep_size:
-        raise ValueError("expert_num must be positive and divisible by ep_size")
+    _check_topology(ep_size, expert_num)
     tiling_arguments = _tiling_arguments(
         "all_to_allv_grouped_mat_mul",
         tiling,
@@ -275,7 +277,7 @@ def alltoallv_gmm(
         raise ValueError("all_to_allv_out must have shape [sum(global_tokens_per_local_expert), x.shape[1]]")
     route_metadata = (
         _build_route_metadata(global_host_values, ep_size, expert_num, x.device)
-        if global_host_values is not None
+        if global_host_values is not None and ep_size <= _MOE_ROUTE_MAX_RANKS
         else None
     )
     if out is None:
@@ -318,11 +320,7 @@ def gmm_alltoallv(
     be inferred from the input shape under imbalanced routing.
     All ranks in the collective must use the same configuration.
     """
-    config = get_udma_config()
-    if ep_size != config.world_size:
-        raise ValueError("TP=1 requires ep_size == UDMA world_size")
-    if expert_num <= 0 or expert_num % ep_size:
-        raise ValueError("expert_num must be positive and divisible by ep_size")
+    _check_topology(ep_size, expert_num)
     tiling_arguments = _tiling_arguments(
         "grouped_mat_mul_all_to_allv",
         tiling,

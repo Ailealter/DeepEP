@@ -16,7 +16,7 @@ namespace deepep::ep_gmm_fused {
 
 class UdmaRuntime {
 public:
-    static constexpr size_t kKernelWorkspaceBytes = 200UL * 1024 * 1024 * sizeof(uint16_t) + 4096;
+    static constexpr size_t kControlBytes = 4096;
 
     static UdmaRuntime& Instance();
 

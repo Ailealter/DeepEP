@@ -16,6 +16,7 @@ from typing import Iterator, Optional
 import torch
 
 from deep_ep._native import require_native
+from ._tiling import WORKSPACE_BYTES as _DATA_BYTES
 
 
 @dataclass(frozen=True)
@@ -37,7 +38,7 @@ _leases = 0
 _context_owned = False
 _session = None
 _closing = False
-_WORKSPACE_BYTES = 400 * 1024 * 1024 + 4096
+_WORKSPACE_BYTES = _DATA_BYTES + 4096
 
 
 def _env_int(name: str, default: Optional[int] = None) -> int:
@@ -129,7 +130,7 @@ def init_udma_group(
             requested = UdmaConfig(rank, world_size, init_method, heap_size, f"npu:{local_rank}")
         valid = (
             all(isinstance(v, int) and not isinstance(v, bool) for v in (rank, world_size, heap_size, local_rank))
-            and 0 <= rank < world_size <= 8
+            and 0 <= rank < world_size <= 128
             and local_rank >= 0
             and _WORKSPACE_BYTES < heap_size < 1 << 63
             and (_config is None or (requested == _config and group is _group_ref))
