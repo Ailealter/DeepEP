@@ -81,6 +81,13 @@ inline uint32_t LocalCopyRowCapacity(uint32_t columns, uint64_t ubBytes)
                : static_cast<uint32_t>((capacity - kWqeScratchBytes) / (4 * alignedColumns));
 }
 
+// Zero means retain the existing k0 tile. Never shrink a valid explicit tiling
+// or borrow the remote WQE scratch to fit a wider local tile.
+inline uint32_t FullKLocalCopyColumns(uint32_t k, uint32_t k0, uint32_t rows, uint64_t ubBytes)
+{
+    return k >= k0 && k != 0 && k % 16 == 0 && rows != 0 && rows <= LocalCopyRowCapacity(k, ubBytes) ? k : 0;
+}
+
 inline const char* CheckValues(const int64_t* values, size_t count, size_t expected, size_t zeroAllowed)
 {
     if (count != expected) {

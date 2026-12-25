@@ -10,7 +10,7 @@ import importlib
 import json
 import threading
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Iterator, Optional
 
 import torch
@@ -28,6 +28,7 @@ class UdmaConfig:
     device: str
     mode: str = "default"
     members: tuple = ()
+    ranks_per_node: int = 0
 
 
 _config: Optional[UdmaConfig] = None
@@ -64,6 +65,36 @@ def _resolve_master_addr(host: str) -> str:
             ) from error
 
 
+def _node_width(rank, world_size, members):
+    """Infer a contiguous multi-node layout. Zero keeps the original per-source path."""
+    if not isinstance(world_size, int) or world_size <= 8:
+        return 0
+    override = os.environ.get("DEEPEP_UDMA_RANKS_PER_NODE")
+    if override is not None:
+        # Report invalid overrides collectively instead of leaving peers inside _agree.
+        try:
+            width = int(override)
+        except ValueError:
+            return -1
+        return width if width == 0 or (0 < width < world_size and world_size % width == 0) else -1
+    if members and members != tuple(range(world_size)):
+        return 0
+    try:
+        width = int(os.environ["LOCAL_WORLD_SIZE"])
+        if (
+            0 < width < world_size
+            and world_size % width == 0
+            and int(os.environ["WORLD_SIZE"]) == world_size
+            and int(os.environ["RANK"]) == rank
+            and int(os.environ["LOCAL_RANK"]) == rank % width
+            and int(os.environ["GROUP_RANK"]) == rank // width
+        ):
+            return width
+    except (KeyError, ValueError):
+        pass
+    return 0
+
+
 def _control_device(group, device):
     backend = str(torch.distributed.get_backend(group)).lower()
     if backend == "hccl":
@@ -76,13 +107,15 @@ def _control_device(group, device):
 def _agree(group, device, config, valid, uid_size):
     """Fixed-size exchange also detects partial/reconfigured initialization."""
     common = (config.world_size, config.heap_size, config.members, config.mode, uid_size)
+    if config.ranks_per_node:
+        common += (config.ranks_per_node,)
     digest = hashlib.sha256(json.dumps(common).encode()).digest()
     payload = torch.tensor([int(valid), int(_config is not None), *digest], dtype=torch.uint8, device=device)
     peers = [torch.empty_like(payload) for _ in range(config.world_size)]
     torch.distributed.all_gather(peers, payload, group=group)
     values = [peer.cpu().tolist() for peer in peers]
     if any(not value[0] for value in values) or any(value[1:] != values[0][1:] for value in values):
-        raise RuntimeError("EP group initialization disagrees across ranks (domain/device/heap/state/UID ABI)")
+        raise RuntimeError("EP group initialization disagrees across ranks (domain/layout/device/heap/state/UID ABI)")
 
 
 def init_udma_group(
@@ -128,14 +161,20 @@ def init_udma_group(
                     raise ValueError("UDMA bootstrap port must be in [1, 65535]")
                 init_method = f"tcp://{host}:{port}"
             requested = UdmaConfig(rank, world_size, init_method, heap_size, f"npu:{local_rank}")
+        width = _node_width(rank, world_size, requested.members)
+        if width:
+            requested = replace(requested, ranks_per_node=width)
         valid = (
             all(isinstance(v, int) and not isinstance(v, bool) for v in (rank, world_size, heap_size, local_rank))
             and 0 <= rank < world_size <= 128
             and local_rank >= 0
+            and width >= 0
             and _WORKSPACE_BYTES < heap_size < 1 << 63
             and (_config is None or (requested == _config and group is _group_ref))
         )
         if group is None and not valid:
+            if width < 0:
+                raise ValueError("DEEPEP_UDMA_RANKS_PER_NODE must be 0 or a positive proper divisor of the EP size")
             raise ValueError("invalid or incompatible UDMA rank/world/device/heap configuration")
         torch_npu.npu.set_device(local_rank)
         core = require_native("EP_GMM_FUSED")
@@ -178,7 +217,10 @@ def init_udma_group(
         _session = session
         _anchor, _config, _group_ref = anchor, requested, group
         _closing = True
-        native._attach_udma(anchor, rank, world_size, core.udma_workspace_address(session), session.capacity)
+        attach_args = (anchor, rank, world_size, core.udma_workspace_address(session), session.capacity)
+        if width:
+            attach_args += (width,)
+        native._attach_udma(*attach_args)
         _closing = False
         return requested
 

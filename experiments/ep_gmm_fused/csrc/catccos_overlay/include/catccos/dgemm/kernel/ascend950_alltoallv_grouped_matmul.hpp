@@ -21,6 +21,7 @@
 
 #include "catccos/catccos.hpp"
 #include "catccos/dgemm/alltoallv_allgather_problem_shape.hpp"
+#include "catccos/dgemm/kernel/alltoallv_gmm_expert_rows.hpp"
 #include "catccos/dgemm/moe_route_metadata.hpp"
 #include "catccos/layout/dist_matrix.hpp"
 #ifdef ENABLE_TIMER
@@ -156,6 +157,8 @@ public:
         GM_ADDR syncCommFinish;
         uint32_t exportCoreCount;
         uint32_t selfCopyCores;
+        bool aggregateRows;
+        uint32_t localCopyColumns;
         BlockCommParams blockCommParams;
 
         CATLASS_HOST_DEVICE
@@ -167,7 +170,7 @@ public:
                LayoutTagB layoutTagB_, GM_ADDR ptrSymmetric_, GM_ADDR syncMmadFinish_, GM_ADDR syncCommFinish_,
                BlockCommParams const& allToAllVGmmParams_, GM_ADDR ptrAllToAllVOutput_ = nullptr,
                GM_ADDR ptrRouteMetadata_ = nullptr, uint32_t stageRows_ = 0, uint32_t exportCoreCount_ = 0,
-               uint32_t selfCopyCores_ = 0)
+               uint32_t selfCopyCores_ = 0, bool aggregateRows_ = false, uint32_t localCopyColumns_ = 0)
             : ExportParams(ptrAllToAllVOutput_),
               problemShape(problemShape_),
               commInterval(commInterval_),
@@ -186,6 +189,8 @@ public:
               syncCommFinish(syncCommFinish_),
               exportCoreCount(exportCoreCount_),
               selfCopyCores(selfCopyCores_),
+              aggregateRows(aggregateRows_),
+              localCopyColumns(localCopyColumns_),
               blockCommParams(allToAllVGmmParams_)
         {
         }
@@ -214,6 +219,8 @@ public:
         uint32_t stageRows{0};
         uint32_t exportCoreCount{0};
         uint32_t selfCopyCores{0};
+        bool aggregateRows{false};
+        uint32_t localCopyColumns{0};
     };
 
     static Params ToUnderlyingArguments(Arguments const& args, uint8_t* workspace = nullptr)
@@ -247,7 +254,8 @@ public:
 
         return Params(problemShape, args.commInterval, args.ptrA, layoutA, args.ptrB, layoutB, args.ptrC, layoutC, tagA,
                       tagB, gmSymmetric, syncMmadFinish, syncCommFinish, blockCommParams, args.ptrAllToAllVOutput,
-                      args.ptrRouteMetadata, args.stageRows, args.exportCoreCount, args.selfCopyCores);
+                      args.ptrRouteMetadata, args.stageRows, args.exportCoreCount, args.selfCopyCores,
+                      args.aggregateRows, args.localCopyColumns);
     }
 
     CATLASS_DEVICE
@@ -277,6 +285,7 @@ public:
     template <int32_t CORE_TYPE = g_coreType>
     CATLASS_DEVICE void operator()(Params const& params);
 
+    template <bool Aggregate>
     CATLASS_DEVICE static BlockMmadScheduler MakeMmadScheduler(Params const& params, uint32_t commShapeM,
                                                                MatrixCoord const& blockShapeMN)
     {
@@ -284,7 +293,8 @@ public:
             const uint64_t schedulerOffset =
                 static_cast<uint64_t>(AscendC::GetBlockIdx()) * BlockMmadScheduler::WORKSPACE_BYTES;
             GM_ADDR schedulerWorkspace = params.ptrSchedulerWorkspace + schedulerOffset;
-            return BlockMmadScheduler{params.problemShape, commShapeM, blockShapeMN, schedulerWorkspace};
+            return BlockMmadScheduler{params.problemShape, commShapeM, blockShapeMN, schedulerWorkspace,
+                                      Aggregate && !EXPORT_ALLTOALLV};
         } else {
             return BlockMmadScheduler{params.problemShape, commShapeM, blockShapeMN};
         }
@@ -293,12 +303,26 @@ public:
     template <>
     CATLASS_DEVICE void operator()<AscendC::AIC>(Params const& params)
     {
-        BlockMmad mmad{resource};
+        if constexpr (USE_GM_SCHEDULER && USE_UDMA_PEER_SERIAL_SCHEDULE) {
+            if (params.aggregateRows) {
+                RunAic<true>(params);
+                return;
+            }
+        }
+        RunAic<false>(params);
+    }
+
+    template <bool Aggregate>
+    CATLASS_DEVICE void RunAic(Params const& params)
+    {
+        using Mmad = std::conditional_t<Aggregate, ExpertRows::Block<BlockMmad>, BlockMmad>;
+        Mmad mmad{resource};
+        uint32_t nextTask = AscendC::GetBlockIdx();
 
         GemmCoord blockShape = GemmCoord{L1_TILE_M, L1_TILE_N, L1_TILE_K};
         uint32_t commShapeM = params.stageRows == 0 ? params.commInterval * L1_TILE_M : params.stageRows;
         MatrixCoord commShape{commShapeM, params.problemShape.k()};
-        BlockMmadScheduler scheduler = MakeMmadScheduler(params, commShapeM, blockShape.GetCoordMN());
+        BlockMmadScheduler scheduler = MakeMmadScheduler<Aggregate>(params, commShapeM, blockShape.GetCoordMN());
 
         auto rankSize = params.problemShape.rankSize();
         // Match the AIV staging stride while retaining the logical K for tail tiles.
@@ -335,32 +359,62 @@ public:
                 size_t localExpertOffsetB = localExpertIdx * layout::Capacity(layoutB);
                 auto tensorB = tla::MakeTensor(gmB[localExpertOffsetB], params.layoutB, Catlass::Arch::PositionGM{});
 
-                // Aggregate every source-rank fragment of one expert into one
-                // AIC task domain.  Small per-peer GEMMs can then occupy all
-                // cores while every task still reuses the same expert weight.
-                scheduler.UpdateMmadContext(localExpertIdx);
-                auto remapperA = scheduler.GetRemapperA(commIdx, localExpertIdx);
-                auto remapperC = scheduler.GetRemapperC(commIdx, localExpertIdx);
+                if constexpr (Aggregate) {
+                    // Tile the expert once across all nonempty sources of this round.
+                    // Export reads the same staging rows and keeps its original ordering.
+                    ExpertRows::RowMap<BlockMmadScheduler::MoeConstraints::RANK_SIZE_LIMIT> map;
+                    const uint32_t rows = map.ReadExpert(scheduler, localExpertIdx, stageIdx, commShapeM);
+                    const uint32_t n = params.problemShape.n();
+                    const uint32_t k = params.problemShape.k();
+                    const uint32_t nTiles = CeilDiv(n, L1_TILE_N);
+                    const uint32_t mTiles = CeilDiv(rows, L1_TILE_M);
+                    const uint32_t tasks = mTiles * nTiles;
+                    uint32_t task = nextTask;
+                    for (; task < tasks; task += AscendC::GetBlockNum()) {
+                        MatrixCoord tileCoord{task / nTiles, task % nTiles};
+                        if constexpr (BlockMmadScheduler::M_SPLIT > 1) {
+                            tileCoord = MatrixSwizzle<BlockMmadScheduler::M_SPLIT, 0>::GetCoord(
+                                MatrixCoord{mTiles, nTiles}, task);
+                        }
+                        const uint32_t first = tileCoord.row() * L1_TILE_M;
+                        const uint32_t column = tileCoord.column() * L1_TILE_N;
+                        const uint32_t tileM = Min(L1_TILE_M, rows - first);
+                        const uint32_t tileN = Min(L1_TILE_N, n - column);
+                        const auto window = map.Slice(first, tileM);
+                        ExpertRows::Input input{reinterpret_cast<__gm__ bfloat16_t*>(params.ptrSymmetric), window,
+                                                static_cast<uint32_t>(layoutTagSymmetric.stride(0)), 0U, k};
+                        ExpertRows::Output output{params.ptrC, window, n, column, tileN};
+                        auto weight = tla::GetTile(tensorB, tla::MakeCoord(0U, column), tla::MakeShape(k, tileN));
+                        mmad(input, weight, output, GemmCoord{tileM, tileN, k});
+                    }
+                    // Continue round-robin ownership across expert and stage boundaries.
+                    nextTask = task - tasks;
+                } else {
+                    scheduler.UpdateMmadContext(localExpertIdx);
+                    auto remapperA = scheduler.GetRemapperA(commIdx, localExpertIdx);
+                    auto remapperC = scheduler.GetRemapperC(commIdx, localExpertIdx);
 
-                for (auto iter = scheduler.Begin(); !iter.End(); iter.Next()) {
-                    auto blockOffset = scheduler.GetBlockOffset(iter);
+                    for (auto iter = scheduler.Begin(); !iter.End(); iter.Next()) {
+                        auto blockOffset = scheduler.GetBlockOffset(iter);
 
-                    MatrixCoord commOffsetA{
-                        layoutSymmetricRow(Catlass::MakeCoord<int>(stageIdx, blockOffset.rank(), 0)), 0};
-                    auto blockOffsetA = remapperA(blockOffset);
-                    MatrixCoord blockOffsetB = blockOffset.GetCoordKN();
-                    auto blockOffsetC = remapperC(blockOffset);
-                    auto actualBlockShape = scheduler.RemapActualBlockShape(blockOffset, remapperA, remapperC);
+                        MatrixCoord commOffsetA{
+                            layoutSymmetricRow(Catlass::MakeCoord<int>(stageIdx, blockOffset.rank(), 0)), 0};
+                        auto blockOffsetA = remapperA(blockOffset);
+                        MatrixCoord blockOffsetB = blockOffset.GetCoordKN();
+                        auto blockOffsetC = remapperC(blockOffset);
+                        auto actualBlockShape = scheduler.RemapActualBlockShape(blockOffset, remapperA, remapperC);
 
-                    auto tensorBlockA = GetTile(
-                        tensorSymmetric, tla::MakeCoord(blockOffsetA.row() + commOffsetA.row(), blockOffsetA.column()),
-                        tla::MakeShape(actualBlockShape.m(), actualBlockShape.k()));
-                    auto tensorBlockB = GetTile(tensorB, tla::MakeCoord(blockOffsetB.row(), blockOffsetB.column()),
-                                                tla::MakeShape(actualBlockShape.k(), actualBlockShape.n()));
-                    auto tensorBlockC = GetTile(tensorC, tla::MakeCoord(blockOffsetC.row(), blockOffsetC.column()),
-                                                tla::MakeShape(actualBlockShape.m(), actualBlockShape.n()));
+                        auto tensorBlockA =
+                            GetTile(tensorSymmetric,
+                                    tla::MakeCoord(blockOffsetA.row() + commOffsetA.row(), blockOffsetA.column()),
+                                    tla::MakeShape(actualBlockShape.m(), actualBlockShape.k()));
+                        auto tensorBlockB = GetTile(tensorB, tla::MakeCoord(blockOffsetB.row(), blockOffsetB.column()),
+                                                    tla::MakeShape(actualBlockShape.k(), actualBlockShape.n()));
+                        auto tensorBlockC = GetTile(tensorC, tla::MakeCoord(blockOffsetC.row(), blockOffsetC.column()),
+                                                    tla::MakeShape(actualBlockShape.m(), actualBlockShape.n()));
 
-                    mmad(tensorBlockA, tensorBlockB, tensorBlockC, actualBlockShape);
+                        mmad(tensorBlockA, tensorBlockB, tensorBlockC, actualBlockShape);
+                    }
                 }
             }
 
@@ -376,7 +430,8 @@ public:
     template <>
     CATLASS_DEVICE void operator()<AscendC::AIV>(Params const& params)
     {
-        BlockComm blockRemoteCopy(resource, params.blockCommParams);
+        const uint32_t localColumns = USE_GM_SCHEDULER && !EXPORT_ALLTOALLV ? params.localCopyColumns : 0;
+        BlockComm blockRemoteCopy(resource, params.blockCommParams, localColumns);
         AllToAllVExportPipeline<EXPORT_ALLTOALLV, BlockExport> exportPipeline{resource, params.blockCommParams};
 
         uint32_t commShapeM = params.stageRows == 0 ? params.commInterval * L1_TILE_M : params.stageRows;

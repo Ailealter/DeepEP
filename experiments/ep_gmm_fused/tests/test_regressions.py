@@ -149,6 +149,161 @@ def test_search_deduplicates_derived_and_explicit_staging(tiling):
     assert candidates == [tiling.default_tiling(case)]
 
 
+def test_small_ep_inverse_keeps_derived_staging(tiling):
+    shape = dict(m=65536, k=3072, n=3584)
+    case = dict(operator=tiling.GROUPED_MATMUL, shape=shape, world_size=8, expert_num=56)
+    profile = tiling.default_tiling(case)
+    assert profile["stage_rows"] == 0
+    args = dict(**shape, world_size=8, aic_cores=30)
+    with pytest.raises(ValueError, match="divisible"):
+        tiling.validate_tiling(tiling.GROUPED_MATMUL, profile, **args)
+    tiling.validate_tiling(tiling.GROUPED_MATMUL, dict(profile, stage_rows=128), **args)
+
+
+@pytest.mark.parametrize("world", [16, 64, 128])
+def test_large_ep_staging_bounds(tiling, world):
+    for op, k, n in ((tiling.ALL_TO_ALLV, 3584, 6144), (tiling.GROUPED_MATMUL, 6144, 3584)):
+        shape = dict(m=65536, k=k, n=n)
+        case = dict(operator=op, shape=shape, world_size=world, expert_num=world * 7)
+        profile = tiling.default_tiling(case)
+        args = dict(**shape, world_size=world, aic_cores=32)
+        tiling.validate_tiling(op, profile, **args)
+        tiling.validate_tiling(op, dict(profile, stage_rows=128), **args)
+        tiling.validate_tiling(op, dict(profile, m0=256, stage_rows=256), **args)
+        if world > 32:
+            with pytest.raises(ValueError, match="self_copy_cores"):
+                tiling.validate_tiling(op, dict(profile, self_copy_cores=2), **args)
+
+
+@pytest.mark.parametrize("world", [8, 128])
+def test_symmetric_workspace_limit(tiling, world):
+    # Each BF16 stage holds 32768 rows across ranks, with 4096 columns per row.
+    stage_rows = 32768 // world
+    for op in (tiling.ALL_TO_ALLV, tiling.GROUPED_MATMUL):
+        shape = dict(m=65536, k=4096, n=4096)
+        case = dict(operator=op, shape=shape, world_size=world, expert_num=world * 7)
+        profile = dict(tiling.default_tiling(case), stage_rows=stage_rows)
+        args = dict(**shape, world_size=world, aic_cores=32)
+        tiling.validate_tiling(op, profile, **args)
+        with pytest.raises(ValueError, match="512 MiB"):
+            tiling.validate_tiling(op, dict(profile, stage_rows=stage_rows + profile["m0"]), **args)
+
+
+@pytest.fixture
+def ep(monkeypatch, tiling):
+    # Load the Python operators and record calls at the native boundary.
+    monkeypatch.delenv("DEEPEP_UDMA_RANKS_PER_NODE", raising=False)
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising=False)
+    name = "_test_ep_gmm"
+    package = ModuleType(name)
+    package.__path__ = [str(COMPONENT / "python/deep_ep_experimental/ep_gmm_fused")]
+    monkeypatch.setitem(sys.modules, name, package)
+    monkeypatch.setitem(sys.modules, name + "._tiling", tiling)
+    monkeypatch.setitem(sys.modules, name + "._C", ModuleType(name + "._C"))
+    package.core, package.native = Mock(), Mock()
+    package.core.create_udma_runtime.side_effect = lambda *args: SimpleNamespace(capacity=args[3])
+    torch = Mock(Tensor=object, ops=SimpleNamespace(deep_ep_ep_gmm_fused=package.native))
+    torch.is_tensor.return_value = False
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "torch_npu", Mock())
+    monkeypatch.setitem(sys.modules, "deep_ep._native", SimpleNamespace(require_native=lambda _: package.core))
+    try:
+        importlib.import_module(name + ".ops")
+        yield package
+    finally:
+        for module in ("runtime", "ops", "routing"):
+            sys.modules.pop(name + "." + module, None)
+
+
+@pytest.mark.parametrize("world,width", [(8, 4), (16, 4), (32, 8), (64, 8), (128, 8)])
+def test_bootstrap_and_export_route(ep, monkeypatch, world, width):
+    rank = world - 1
+    env = dict(WORLD_SIZE=world, LOCAL_WORLD_SIZE=width, RANK=rank, LOCAL_RANK=rank % width, GROUP_RANK=rank // width)
+    for key, value in env.items():
+        monkeypatch.setenv(key, str(value))
+    config = ep.runtime.init_udma_group(init_method="tcp://127.0.0.1:29501")
+    capacity = 512 * 1024**2 + 4096
+    assert ep.core.create_udma_runtime.call_args.args[3] == capacity
+    assert config.ranks_per_node == (width if world > 8 else 0)
+    assert ep.native._attach_udma.call_args.args[4:] == ((capacity, width) if world > 8 else (capacity,))
+
+    rows, experts = 257, world * 7
+    local, received = ep.routing.build_rank_route_tables(rows, rank, world, experts)
+    assert sum(local) == sum(received) == rows
+    x = SimpleNamespace(shape=(rows, 256), device=config.device, dtype="bf16")
+    weight = SimpleNamespace(shape=(7, 256, 256))
+    ep.ops.alltoallv_gmm(x, weight, local, received, ep_size=world, expert_num=experts, output_all_to_allv=True)
+    metadata = ep.native.all_to_allv_grouped_mat_mul_udma_export.call_args.args[-2]
+    assert (metadata is None) == (world > 8)
+
+
+def test_node_width_requires_contiguous_world_or_explicit_group_layout(ep, monkeypatch):
+    for key, value in dict(WORLD_SIZE=16, LOCAL_WORLD_SIZE=8, RANK=9, LOCAL_RANK=1, GROUP_RANK=1).items():
+        monkeypatch.setenv(key, str(value))
+    width = ep.runtime._node_width
+    world = tuple(range(16))
+    subgroup = tuple(range(0, 32, 2))
+    assert width(9, 16, world) == 8
+    assert width(9, 16, subgroup) == 0
+    monkeypatch.setenv("GROUP_RANK", "0")
+    assert width(9, 16, world) == 0
+    monkeypatch.setenv("DEEPEP_UDMA_RANKS_PER_NODE", "4")
+    assert width(9, 16, subgroup) == 4
+    assert width(0, 8, ()) == 0
+    monkeypatch.setenv("DEEPEP_UDMA_RANKS_PER_NODE", "0")
+    assert width(9, 16, subgroup) == 0
+
+
+@pytest.mark.parametrize("width", ["-1", "3", "16", "bad"])
+def test_invalid_node_width_rejected_before_allocation(ep, monkeypatch, width):
+    monkeypatch.setenv("DEEPEP_UDMA_RANKS_PER_NODE", width)
+    with pytest.raises(ValueError, match="DEEPEP_UDMA_RANKS_PER_NODE"):
+        ep.runtime.init_udma_group(rank=0, world_size=16, local_rank=0, init_method="tcp://127.0.0.1:29501")
+    ep.core.create_udma_runtime.assert_not_called()
+
+
+@pytest.mark.parametrize("world", [1, 8, 16, 128])
+@pytest.mark.parametrize("experts", [1, 33, 64, 65])
+def test_both_operators_check_local_expert_count_before_dispatch(ep, world, experts):
+    config = ep.runtime.init_udma_group(rank=0, world_size=world, local_rank=0, init_method="tcp://127.0.0.1:29501")
+    count = world * experts
+    route = [1] * count
+    x = SimpleNamespace(shape=(count, 256), device=config.device, dtype="bf16")
+    weight = SimpleNamespace(shape=(experts, 256, 256))
+    for op in (ep.ops.alltoallv_gmm, ep.ops.gmm_alltoallv):
+        if experts > 64:
+            with pytest.raises(ValueError, match="local expert count must not exceed 64"):
+                op(x, weight, route, route, ep_size=world, expert_num=count)
+        else:
+            op(x, weight, route, route, ep_size=world, expert_num=count)
+    assert ep.native.all_to_allv_grouped_mat_mul_udma.call_count == int(experts <= 64)
+    assert ep.native.grouped_mat_mul_all_to_allv_udma_out.call_count == int(experts <= 64)
+
+
+@pytest.mark.parametrize("world,heap", [(129, 1 << 30), (8, 512 * 1024**2), (128, 512 * 1024**2 + 4096)])
+def test_invalid_domain_rejected_before_allocation(ep, world, heap):
+    with pytest.raises(ValueError):
+        ep.runtime.init_udma_group(
+            rank=0, world_size=world, local_rank=0, init_method="tcp://127.0.0.1:29501", heap_size=heap
+        )
+    ep.core.create_udma_runtime.assert_not_called()
+
+
+def test_group_bootstrap_attaches_large_workspace(ep, monkeypatch):
+    dist = ep.runtime.torch.distributed
+    dist.get_backend.return_value = "gloo"
+    dist.get_rank.return_value = 1
+    dist.get_world_size.return_value = 16
+    dist.get_process_group_ranks.return_value = list(range(16))
+    ep.core.runtime_busy.return_value = False
+    ep.core.udma_unique_id_size.return_value = 16
+    agree = Mock()
+    monkeypatch.setattr(ep.runtime, "_agree", agree)
+    ep.runtime.init_udma_group(group=object(), local_rank=1)
+    assert agree.call_args.args[3] is True
+    assert ep.native._attach_udma.call_args.args[-1] == 512 * 1024**2 + 4096
+
+
 def test_native_tiling_validation(tmp_path):
     compiler = shutil.which("g++") or shutil.which("clang++")
     if compiler is None:

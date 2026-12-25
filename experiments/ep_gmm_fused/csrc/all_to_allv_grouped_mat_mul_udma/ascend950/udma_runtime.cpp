@@ -17,7 +17,8 @@ UdmaRuntime& UdmaRuntime::Instance()
     return runtime;
 }
 
-void UdmaRuntime::Attach(int32_t rank, int32_t worldSize, uintptr_t workspace, uint64_t workspaceBytes)
+void UdmaRuntime::Attach(int32_t rank, int32_t worldSize, uintptr_t workspace, uint64_t workspaceBytes,
+                         uint32_t ranksPerNode)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     TORCH_CHECK(rank >= 0 && rank < worldSize, "invalid UDMA rank ", rank, " for world size ", worldSize);
@@ -34,6 +35,7 @@ void UdmaRuntime::Attach(int32_t rank, int32_t worldSize, uintptr_t workspace, u
 
     rank_ = rank;
     worldSize_ = worldSize;
+    ranksPerNode_ = ranksPerNode;
     device_ = device;
     initialized_ = true;
 }
@@ -74,6 +76,7 @@ void UdmaRuntime::Detach(aclrtStream stream)
     initialized_ = false;
     rank_ = -1;
     worldSize_ = 0;
+    ranksPerNode_ = 0;
     workspace_ = nullptr;
     lastStream_ = nullptr;
     fftsAddress_ = 0;
@@ -102,6 +105,12 @@ int32_t UdmaRuntime::WorldSize() const
 {
     EnsureInitialized();
     return worldSize_;
+}
+
+uint32_t UdmaRuntime::RanksPerNode() const
+{
+    EnsureInitialized();
+    return ranksPerNode_;
 }
 
 }  // namespace deepep::ep_gmm_fused

@@ -21,7 +21,7 @@ public:
     static UdmaRuntime& Instance();
 
     // Borrow the public Session's workspace; this adapter never owns SHMEM.
-    void Attach(int32_t rank, int32_t worldSize, uintptr_t workspace, uint64_t workspaceBytes);
+    void Attach(int32_t rank, int32_t worldSize, uintptr_t workspace, uint64_t workspaceBytes, uint32_t ranksPerNode);
     void Detach(aclrtStream stream);
     void EnsureInitialized() const;
     void CheckDevice(int32_t device) const;
@@ -31,6 +31,7 @@ public:
     uint64_t FftsAddress() const;
     int32_t Rank() const;
     int32_t WorldSize() const;
+    uint32_t RanksPerNode() const;
 
 private:
     UdmaRuntime() = default;
@@ -43,6 +44,7 @@ private:
     bool initialized_{false};
     int32_t rank_{-1};
     int32_t worldSize_{0};
+    uint32_t ranksPerNode_{0};
     uint8_t* workspace_{nullptr};
     aclrtStream lastStream_{nullptr};
     uint64_t fftsAddress_{0};

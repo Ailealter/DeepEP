@@ -170,15 +170,19 @@ void CheckNpuTensor(const at::Tensor& tensor, const char* name, at::ScalarType d
 }
 
 void AttachUdma(const at::Tensor& deviceAnchor, int64_t rank, int64_t worldSize, int64_t workspaceAddress,
-                int64_t workspaceBytes)
+                int64_t workspaceBytes, int64_t ranksPerNode)
 {
     CheckNpuTensor(deviceAnchor, "device_anchor", at::kByte);
     TORCH_CHECK(worldSize > 0 && worldSize <= TilingValidation::kMaxRanks && rank >= 0 && rank < worldSize,
                 "invalid UDMA topology");
+    TORCH_CHECK(ranksPerNode == 0 || (TilingValidation::IsLargeEp(worldSize) && ranksPerNode > 0 &&
+                                      ranksPerNode < worldSize && worldSize % ranksPerNode == 0),
+                "invalid contiguous UDMA node layout");
     TORCH_CHECK(workspaceAddress > 0 && workspaceBytes > 0, "invalid public runtime workspace");
     const c10::OptionalDeviceGuard guard(deviceAnchor.device());
     UdmaRuntime::Instance().Attach(static_cast<int32_t>(rank), static_cast<int32_t>(worldSize),
-                                   static_cast<uintptr_t>(workspaceAddress), static_cast<uint64_t>(workspaceBytes));
+                                   static_cast<uintptr_t>(workspaceAddress), static_cast<uint64_t>(workspaceBytes),
+                                   static_cast<uint32_t>(ranksPerNode));
 }
 
 void DetachUdma(const at::Tensor& deviceAnchor)
@@ -319,6 +323,12 @@ at::Tensor AllToAllVGroupedMatMulUdmaImpl(
     Catlass::MatrixCoord commBlockShape{tiling.commBlockM, RoundUp(k, tiling.k0)};
     Catlass::MatrixCoord commTileShape{tiling.localCopyTileRows, tiling.k0};
     const uint64_t fftsAddress = runtime.FftsAddress();
+    const bool aggregateRows = TilingValidation::IsLargeEp(ranks) && runtime.RanksPerNode() != 0;
+    uint32_t localCopyColumns = 0;
+    if (aggregateRows && !allToAllVOutputOptional.has_value()) {
+        localCopyColumns = TilingValidation::FullKLocalCopyColumns(k, tiling.k0, tiling.localCopyTileRows,
+                                                                   static_cast<uint64_t>(hardware[1]));
+    }
     auto launchSelected = [&](auto configTag) {
         using SelectedConfig = typename decltype(configTag)::type;
         using SelectedDeviceOp = typename SelectedConfig::Device;
@@ -349,6 +359,8 @@ at::Tensor AllToAllVGroupedMatMulUdmaImpl(
             tiling.stageRows,
             tiling.exportCoreCount,
             tiling.selfCopyCores,
+            aggregateRows,
+            localCopyColumns,
         };
 
         LaunchUdma<SelectedConfig>("AllToAllVGroupedMatMulUdma", arguments, x, blockDim, stream, fftsAddress);
@@ -516,8 +528,8 @@ std::tuple<at::Tensor, at::Tensor> AllToAllVGroupedMatMulUdmaOutExportMeta(
 TORCH_LIBRARY_FRAGMENT(EXTENSION_MODULE_NAME, m)
 {
     m.def(
-        "_attach_udma(Tensor device_anchor, int rank, int world_size, int workspace_address, int workspace_bytes) -> "
-        "()");
+        "_attach_udma(Tensor device_anchor, int rank, int world_size, int workspace_address, int workspace_bytes, "
+        "int ranks_per_node=0) -> ()");
     m.def("_detach_udma(Tensor device_anchor) -> ()");
     m.def("_tiling_hardware(Tensor device_anchor) -> int[]");
     m.def(
